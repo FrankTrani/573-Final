@@ -529,11 +529,9 @@ static void bigfoot(Pose pose)
 }
 
 /* Project the caster onto a plane by intersecting rays from the lamp. */
-static void projectShadow(const GLfloat plane[4], const GLfloat lamp[4])
+static void projectShadow(const GLfloat plane[4], const GLfloat lamp[4], float dot)
 {
     GLfloat matrix[16];
-    float dot = plane[0] * lamp[0] + plane[1] * lamp[1] +
-                plane[2] * lamp[2] + plane[3];
     for (int column = 0; column < 4; ++column)
         for (int row = 0; row < 4; ++row)
             matrix[column * 4 + row] = (column == row ? dot : 0) - lamp[row] * plane[column];
@@ -543,6 +541,18 @@ static void projectShadow(const GLfloat plane[4], const GLfloat lamp[4])
 static void shadowOnSurface(const GLfloat lamp[4], const GLfloat plane[4],
                             const Facet *face, int stencil)
 {
+    float source = plane[0] * lamp[0] + plane[1] * lamp[1] +
+                   plane[2] * lamp[2] + plane[3];
+    if (source <= .001f)
+        return;
+
+    /* Clip the original triangles between the receiver and the lamp.
+       Leave the view matrix invertible for glClipPlane and put the
+       singular shadow transform on the projection stack instead. */
+    GLdouble receiver[] = {plane[0], plane[1], plane[2], plane[3]};
+    GLdouble lightLimit[] = {-plane[0], -plane[1], -plane[2], source - plane[3] - .001};
+    GLfloat view[16];
+    glGetFloatv(GL_MODELVIEW_MATRIX, view);
     glStencilFunc(GL_ALWAYS, stencil, 0xff);
     glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
@@ -551,12 +561,26 @@ static void shadowOnSurface(const GLfloat lamp[4], const GLfloat plane[4],
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(-2, -2);
     glDepthFunc(GL_LEQUAL);
+    glMatrixMode(GL_PROJECTION);
     glPushMatrix();
-    projectShadow(plane, lamp);
+    glMultMatrixf(view);
+    projectShadow(plane, lamp, source);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+    glClipPlane(GL_CLIP_PLANE0, receiver);
+    glClipPlane(GL_CLIP_PLANE1, lightLimit);
+    glEnable(GL_CLIP_PLANE0);
+    glEnable(GL_CLIP_PLANE1);
     glTranslatef(hidden.x, 0, hidden.z);
     glRotatef(hiddenFacing, 0, 1, 0);
     bigfoot(hiddenPose);
+    glDisable(GL_CLIP_PLANE1);
+    glDisable(GL_CLIP_PLANE0);
     glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
     glDisable(GL_POLYGON_OFFSET_FILL);
 
     /* Redraw only the marked portion of the same receiving surface. */
@@ -595,13 +619,7 @@ static void drawShadows(const GLfloat lamp[4], int receivers)
             const Facet *face = &clueFacets[i][side];
             Vec n = face->normal, p = face->corner[0];
             GLfloat plane[] = {n.x, n.y, n.z, -(n.x * p.x + n.y * p.y + n.z * p.z)};
-            float halfHeight = 1.34f - .30f * hiddenPose.crouch;
-            float caster = n.x * hidden.x + n.y * halfHeight + n.z * hidden.z + plane[3];
-            float source = n.x * lamp[0] + n.y * lamp[1] + n.z * lamp[2] + plane[3];
-            float extent = halfHeight * fabsf(n.y) + 1.23f * hypotf(n.x, n.z);
-            /* Keep the caster between the light and the receiver plane. */
-            if (caster > extent && source > caster + extent)
-                shadowOnSurface(lamp, plane, face, stencil++);
+            shadowOnSurface(lamp, plane, face, stencil++);
         }
     }
     glDisable(GL_STENCIL_TEST);
@@ -800,7 +818,7 @@ static void render(GLFWwindow *window, int receivers)
         glLightfv(GL_LIGHT0, GL_SPOT_DIRECTION, beamVector);
     }
     forest();
-    if (flashlight && receivers)
+    if (flashlight && receivers && viewMode != TRAIL_VIEW)
         drawShadows(lamp, receivers);
     glDisable(GL_LIGHT0);
     glDisable(GL_LIGHTING);
@@ -968,7 +986,22 @@ static int smokeTest(GLFWwindow *window)
     {
         int darkened = compareShadows(window, w, h, ALL_SHADOWS, litWith, litWithout);
         printf("%s: %d shadow pixels\n", viewNames[viewMode], darkened);
-        clueViewsCorrect &= viewMode == mode && darkened > 100;
+        clueViewsCorrect &= viewMode == mode &&
+                             (mode == TRAIL_VIEW ? memcmp(litWith, litWithout, bytes) == 0
+                                                 : darkened > 100);
+        if (mode == TRAIL_VIEW)
+        {
+            /* The beam should still illuminate the scene without revealing the clue. */
+            flashlight = 0;
+            render(window, ALL_SHADOWS);
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, litWithout);
+            flashlight = 1;
+            int illuminated = 0;
+            for (size_t i = 0; i < bytes; i += 4)
+                illuminated += litWith[i] > litWithout[i] + 2;
+            printf("Trail flashlight: %d illuminated pixels\n", illuminated);
+            clueViewsCorrect &= illuminated > 100;
+        }
         key(window, GLFW_KEY_P, 0, GLFW_PRESS, 0);
     }
     viewMode = RIDGE_VIEW;

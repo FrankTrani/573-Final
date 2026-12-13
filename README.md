@@ -2,7 +2,8 @@
 
 Search an Appalachian forest clearing at dusk. Use the first-person trail view
 to move, then press **P** for the raised ridge or overhead map view. Sweep the
-flashlight across the grass, rocks, and tree trunks with **I/J/K/L** in any view. Look for a
+flashlight across the grass, rocks, and tree trunks with **I/J/K/L** in any view.
+Only ridge and map views reveal Bigfoot's shadow. Look for a
 moving fragment of shadow as Bigfoot crouches, peeks, or changes cover.
 
 Use the illuminated surface and the direction of your beam to work backward
@@ -50,7 +51,7 @@ make
   coordinates, and both hand-drawn surfaces and GLU primitives supply their
   own UVs. If an image is missing, the game uses its procedural fallback.
 - **Shadows.** An articulated 3D Bigfoot moves along one of three cover
-  routes. In all three views, the program projects his current pose from
+  routes. In ridge and map views, the program projects his current pose from
   the flashlight onto the ground and nearby faceted trunks and boulders. The stencil buffer
   clips each projected fragment to its surface. Those fragments are the
   visual clues during the hunt. A location check uses Bigfoot's current world
