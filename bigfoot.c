@@ -4,17 +4,19 @@
 #include <GLFW/glfw3.h>
 #include <GL/glu.h>
 #include <math.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <jpeglib.h>
 
 #define TEX_SIZE 128
 #define CLUE_PROPS 6
 #define PROP_SIDES 10
 #define PI 3.14159265358979323846
-#define REACH_DISTANCE .88f
-#define COVER_HOLD 4.5f
+#define REACH_DISTANCE 1.25f
+#define COVER_HOLD 6.0f
 #define COVER_STEP 2.1f
 
 typedef struct
@@ -41,7 +43,8 @@ enum
 {
     TREE_SHADOW = 1,
     ROCK_SHADOW = 2,
-    ALL_SHADOWS = 3
+    GROUND_SHADOW = 4,
+    ALL_SHADOWS = TREE_SHADOW | ROCK_SHADOW | GROUND_SHADOW
 };
 
 enum
@@ -76,10 +79,23 @@ static int coverRoute;
 static float yaw, pitch, lightYaw, lightPitch, hiddenFacing;
 static int flashlight = 1, found, viewMode;
 static double messageUntil;
+static int closeGuess;
 static float coverTime;
 static GLuint textures[MATERIALS];
 static GLUquadric *quadric;
 static unsigned randomState = 149u;
+
+typedef struct
+{
+    struct jpeg_error_mgr base;
+    jmp_buf jump;
+} JpegError;
+
+static void jpegFailure(j_common_ptr info)
+{
+    JpegError *error = (JpegError *)info->err;
+    longjmp(error->jump, 1);
+}
 
 static float clamp(float value, float low, float high)
 {
@@ -129,12 +145,78 @@ static void makeForest(void)
     }
 }
 
+static unsigned char *loadJpeg(const char *path, int *width, int *height)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return NULL;
+
+    struct jpeg_decompress_struct decoder;
+    JpegError error;
+    decoder.err = jpeg_std_error(&error.base);
+    error.base.error_exit = jpegFailure;
+    if (setjmp(error.jump))
+    {
+        jpeg_destroy_decompress(&decoder);
+        fclose(file);
+        return NULL;
+    }
+
+    jpeg_create_decompress(&decoder);
+    jpeg_stdio_src(&decoder, file);
+    jpeg_read_header(&decoder, TRUE);
+    decoder.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&decoder);
+    *width = (int)decoder.output_width;
+    *height = (int)decoder.output_height;
+    size_t stride = (size_t)*width * 3;
+    unsigned char *pixels = malloc(stride * (size_t)*height);
+    if (!pixels)
+    {
+        jpeg_destroy_decompress(&decoder);
+        fclose(file);
+        return NULL;
+    }
+    while (decoder.output_scanline < decoder.output_height)
+    {
+        unsigned char *row = pixels + (size_t)decoder.output_scanline * stride;
+        jpeg_read_scanlines(&decoder, &row, 1);
+    }
+    jpeg_finish_decompress(&decoder);
+    jpeg_destroy_decompress(&decoder);
+    fclose(file);
+    return pixels;
+}
+
+static void uploadTexture(int type, int width, int height, const unsigned char *image)
+{
+    glBindTexture(GL_TEXTURE_2D, textures[type]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGB, width, height, GL_RGB,
+                      GL_UNSIGNED_BYTE, image);
+}
+
 static void makeTextures(void)
 {
     static const float color[MATERIALS][3] = {{104, 96, 72}, {115, 91, 69}, {133, 137, 135}};
+    static const char *files[MATERIALS] = {"grass.jpg", "tree.jpg", "rock.jpg"};
     glGenTextures(MATERIALS, textures);
     for (int type = 0; type < MATERIALS; ++type)
     {
+        int width, height;
+        unsigned char *loaded = loadJpeg(files[type], &width, &height);
+        if (loaded)
+        {
+            uploadTexture(type, width, height, loaded);
+            free(loaded);
+            continue;
+        }
+        fprintf(stderr, "Could not load %s; using the procedural fallback.\n", files[type]);
+
         unsigned char image[TEX_SIZE][TEX_SIZE][3];
         for (int y = 0; y < TEX_SIZE; ++y)
             for (int x = 0; x < TEX_SIZE; ++x)
@@ -156,11 +238,7 @@ static void makeTextures(void)
                 for (int channel = 0; channel < 3; ++channel)
                     image[y][x][channel] = (unsigned char)clamp(color[type][channel] * pattern, 0, 255);
             }
-        glBindTexture(GL_TEXTURE_2D, textures[type]);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGB, TEX_SIZE, TEX_SIZE, GL_RGB,
-                          GL_UNSIGNED_BYTE, image);
+        uploadTexture(type, TEX_SIZE, TEX_SIZE, &image[0][0][0]);
     }
 }
 
@@ -487,8 +565,13 @@ static void shadowOnSurface(const GLfloat lamp[4], const GLfloat plane[4],
     glDepthFunc(GL_EQUAL);
     glStencilFunc(GL_EQUAL, stencil, 0xff);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-    material(face->texture, 1, 1, 1);
-    drawFacet(face);
+    if (face)
+    {
+        material(face->texture, 1, 1, 1);
+        drawFacet(face);
+    }
+    else
+        drawGround();
 }
 
 static void drawShadows(const GLfloat lamp[4], int receivers)
@@ -498,6 +581,11 @@ static void drawShadows(const GLfloat lamp[4], int receivers)
     glDepthMask(GL_FALSE);
     glEnable(GL_STENCIL_TEST);
     glClear(GL_STENCIL_BUFFER_BIT);
+    if (receivers & GROUND_SHADOW)
+    {
+        const GLfloat ground[] = {0, 1, 0, 0};
+        shadowOnSurface(lamp, ground, NULL, stencil++);
+    }
     for (int i = 0; i < CLUE_PROPS; ++i)
     {
         if (!(receivers & (props[i].tree ? TREE_SHADOW : ROCK_SHADOW)))
@@ -621,9 +709,9 @@ static void searchHud(int w, int h)
     {
         const char *hint = "P  CHANGE VIEW     E  CHECK LOCATION";
         if (viewMode == TRAIL_VIEW)
-            hint = "P  SWITCH VIEW TO TRACK SHADOWS";
+            hint = "P  SWITCH VIEW TO CHECK LOCATION";
         else if (messageUntil > 0)
-            hint = "NO SIGN HERE";
+            hint = closeGuess ? "CLOSE  TRY A FEW STEPS AWAY" : "NO SIGN HERE";
         else if (!flashlight)
             hint = "F  LIGHT THE ROCKS AND TREES";
         label(hint, w * .56f, 9 * size, size);
@@ -712,7 +800,7 @@ static void render(GLFWwindow *window, int receivers)
         glLightfv(GL_LIGHT0, GL_SPOT_DIRECTION, beamVector);
     }
     forest();
-    if (viewMode != TRAIL_VIEW && flashlight && receivers)
+    if (flashlight && receivers)
         drawShadows(lamp, receivers);
     glDisable(GL_LIGHT0);
     glDisable(GL_LIGHTING);
@@ -822,8 +910,11 @@ static void key(GLFWwindow *window, int code, int scan, int action, int mods)
         viewMode = (viewMode + 1) % VIEW_COUNT;
     if (code == GLFW_KEY_E && viewMode != TRAIL_VIEW)
     {
-        found = hypotf(player.x - hidden.x, player.z - hidden.z) <= REACH_DISTANCE;
+        float distance = hypotf(player.x - hidden.x, player.z - hidden.z);
+        found = distance <= REACH_DISTANCE;
+        closeGuess = distance <= 3.0f;
         glfwSetWindowTitle(window, found ? "Appalachian Shadow | Bigfoot found! R to search again"
+                                         : closeGuess ? "Appalachian Shadow | Close! Try a few steps away."
                                          : "Appalachian Shadow | No sign here. Follow the shadow.");
         messageUntil = glfwGetTime() + 2.5;
     }
@@ -877,9 +968,7 @@ static int smokeTest(GLFWwindow *window)
     {
         int darkened = compareShadows(window, w, h, ALL_SHADOWS, litWith, litWithout);
         printf("%s: %d shadow pixels\n", viewNames[viewMode], darkened);
-        int expectedShadow = mode != TRAIL_VIEW;
-        clueViewsCorrect &= viewMode == mode &&
-                            (expectedShadow ? darkened > 100 : darkened == 0);
+        clueViewsCorrect &= viewMode == mode && darkened > 100;
         key(window, GLFW_KEY_P, 0, GLFW_PRESS, 0);
     }
     viewMode = RIDGE_VIEW;
@@ -887,6 +976,9 @@ static int smokeTest(GLFWwindow *window)
     int treePixels = compareShadows(window, w, h, TREE_SHADOW, litWith, litWithout);
     testView(1, 0);
     int rockPixels = compareShadows(window, w, h, ROCK_SHADOW, litWith, litWithout);
+    int groundPixels = compareShadows(window, w, h, GROUND_SHADOW, litWith, litWithout);
+    printf("Grass: %d shadow pixels\n", groundPixels);
+    clueViewsCorrect &= groundPixels > 100;
     printf("Tree trunks: %d shadow pixels. Boulders: %d shadow pixels.\n", treePixels, rockPixels);
     clueViewsCorrect &= treePixels > 100 && rockPixels > 100;
     for (size_t route = 0; route < ROUTE_COUNT; ++route)
@@ -921,14 +1013,14 @@ static int smokeTest(GLFWwindow *window)
     key(window, GLFW_KEY_P, 0, GLFW_PRESS, 0);
     player = start;
     key(window, GLFW_KEY_E, 0, GLFW_PRESS, 0);
-    int rejectedDistantGuess = !found;
+    int rejectedDistantGuess = !found && !closeGuess;
     Vec previousCover = hidden;
     updateBigfoot(COVER_HOLD + COVER_STEP);
     player.x = previousCover.x;
     player.z = previousCover.z;
     key(window, GLFW_KEY_E, 0, GLFW_PRESS, 0);
-    int rejectedOldCover = !found;
-    player.x = hidden.x;
+    int rejectedOldCover = !found && closeGuess;
+    player.x = hidden.x + 1.2f;
     player.z = hidden.z;
     key(window, GLFW_KEY_E, 0, GLFW_PRESS, 0);
     int acceptedCorrectGuess = found;
