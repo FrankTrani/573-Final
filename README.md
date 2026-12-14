@@ -43,8 +43,11 @@ make
   `glOrtho`. The flashlight stays with the player in every view.
 - **Lighting.** Fixed-function OpenGL lighting follows the class spotlight
   example. `GL_LIGHT0` is the movable flashlight, and `GL_LIGHT1` supplies
-  cool directional light. The ground and nearby walls are subdivided so
-  vertex lighting can show the spotlight across their surfaces.
+  cool directional light. A depth map rendered from the flashlight records
+  the nearest surface along each ray. The camera draws the moonlit forest
+  first, then adds the flashlight only where the depth comparison passes.
+  Tree crowns have downward-facing bases so their lit exterior is hidden
+  from below.
 - **Texture.** The ground, trunks, and rocks use UV-mapped textures from
   `grass.jpg`, `tree.jpg`, and `rock.jpg`. Mipmap filtering
   keeps the images readable at a distance. Ground UVs tile over world
@@ -57,5 +60,6 @@ make
   visual clues during the hunt. A location check uses Bigfoot's current world
   coordinates, and his model becomes visible on the reward screen.
 
-Run `./bigfoot --smoke-test` from a graphical session to check ground, tree, and rock
+Run `./bigfoot --smoke-test` from a graphical session to check flashlight
+occlusion, first-person clue hiding, ground, tree, and rock
 shadows, all six cover spots, pose changes, location checks, and restart.

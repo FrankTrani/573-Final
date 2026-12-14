@@ -2,6 +2,7 @@
 #include <windows.h>
 #endif
 #include <GLFW/glfw3.h>
+#include <GL/glext.h>
 #include <GL/glu.h>
 #include <math.h>
 #include <setjmp.h>
@@ -12,6 +13,7 @@
 #include <jpeglib.h>
 
 #define TEX_SIZE 128
+#define BEAM_ANGLE 24
 #define CLUE_PROPS 6
 #define PROP_SIDES 10
 #define PI 3.14159265358979323846
@@ -82,6 +84,9 @@ static double messageUntil;
 static int closeGuess;
 static float coverTime;
 static GLuint textures[MATERIALS];
+static GLuint shadowMap;
+static int shadowMapSize;
+static void (APIENTRY *activeTexture)(GLenum);
 static GLUquadric *quadric;
 static unsigned randomState = 149u;
 
@@ -254,10 +259,24 @@ static int setup(void)
         fputs("A stencil buffer is required to draw the projected shadows.\n", stderr);
         return 0;
     }
+    activeTexture = (void (APIENTRY *)(GLenum))glfwGetProcAddress("glActiveTexture");
+    if (!activeTexture)
+        return 0;
+    glGenTextures(1, &shadowMap);
+    glBindTexture(GL_TEXTURE_2D, shadowMap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_TEXTURE_MODE, GL_ALPHA);
     quadric = gluNewQuadric();
     if (!quadric)
         return 0;
     gluQuadricTexture(quadric, GL_TRUE);
+    gluQuadricOrientation(quadric, GLU_OUTSIDE);
+    gluQuadricNormals(quadric, GLU_SMOOTH);
     makeTextures();
 
     glEnable(GL_DEPTH_TEST);
@@ -266,7 +285,7 @@ static int setup(void)
     glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
     glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
     glLightfv(GL_LIGHT0, GL_DIFFUSE, warm);
-    glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, 24);
+    glLightf(GL_LIGHT0, GL_SPOT_CUTOFF, BEAM_ANGLE);
     glLightf(GL_LIGHT0, GL_SPOT_EXPONENT, 9);
     glLightf(GL_LIGHT0, GL_LINEAR_ATTENUATION, .025f);
     glLightf(GL_LIGHT0, GL_QUADRATIC_ATTENUATION, .004f);
@@ -348,6 +367,10 @@ static void upright(float y, float radius, float top, float height, int slices)
     glTranslatef(0, y, 0);
     glRotatef(-90, 1, 0, 0);
     gluCylinder(quadric, radius, top, height, slices, 5);
+    /* Close the base with a downward normal, including the foliage cones. */
+    gluQuadricOrientation(quadric, GLU_INSIDE);
+    gluDisk(quadric, 0, radius, slices, 1);
+    gluQuadricOrientation(quadric, GLU_OUTSIDE);
     glPopMatrix();
 }
 
@@ -452,7 +475,7 @@ static void forest(void)
             material(-1, .19f, .34f, .24f);
             for (int level = 0; level < 3; ++level)
                 upright(p.height * (.42f + .17f * level),
-                        p.height * (.24f - .049f * level), .02f, p.height * .34f, 10);
+                        p.height * (.24f - .049f * level), 0, p.height * .34f, 10);
         }
         else if (i >= CLUE_PROPS)
         {
@@ -462,6 +485,84 @@ static void forest(void)
         }
         glPopMatrix();
     }
+}
+
+/* Reuse the back buffer before drawing the camera view. Only the environment
+   casts here, so the map cannot reveal Bigfoot in trail view. */
+static void mapFlashlight(Vec lamp, Vec beam, int w, int h, GLfloat matrix[16])
+{
+    int size = w < h ? w : h;
+    if (size > 1536)
+        size = 1536;
+    glViewport(0, 0, size, size);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(2 * BEAM_ANGLE, 1, .08, 115);
+    look(lamp, beam);
+    glGetFloatv(GL_PROJECTION_MATRIX, matrix);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(2, 4);
+    forest();
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDisable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, shadowMap);
+    if (size != shadowMapSize)
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, size, size, 0,
+                     GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+        shadowMapSize = size;
+    }
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, size, size);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glViewport(0, 0, w, h);
+}
+
+/* Unit zero supplies the material. Unit one compares light-space depth
+   and masks the flashlight redraw, leaving the moonlit base in shadow. */
+static void drawFlashlight(const GLfloat matrix[16])
+{
+    activeTexture(GL_TEXTURE1);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, shadowMap);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    glTranslatef(.5f, .5f, .5f);
+    glScalef(.5f, .5f, .5f);
+    glMultMatrixf(matrix);
+    glMatrixMode(GL_MODELVIEW);
+    /* Capture world coordinates before the individual prop transforms. */
+    for (int i = 0; i < 4; ++i)
+    {
+        GLfloat axis[4] = {0};
+        axis[i] = 1;
+        glTexGeni(GL_S + i, GL_TEXTURE_GEN_MODE, GL_EYE_LINEAR);
+        glTexGenfv(GL_S + i, GL_EYE_PLANE, axis);
+        glEnable(GL_TEXTURE_GEN_S + i);
+    }
+    activeTexture(GL_TEXTURE0);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, .5f);
+    glEnable(GL_CULL_FACE);
+    glDepthFunc(GL_EQUAL);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_LIGHT0);
+    forest();
+    glDisable(GL_LIGHT0);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_ALPHA_TEST);
+    activeTexture(GL_TEXTURE1);
+    for (int i = 0; i < 4; ++i)
+        glDisable(GL_TEXTURE_GEN_S + i);
+    glDisable(GL_TEXTURE_2D);
+    activeTexture(GL_TEXTURE0);
 }
 
 /* An ellipsoid aligned between two joints. */
@@ -778,6 +879,9 @@ static void render(GLFWwindow *window, int receivers)
         winScreen(w, h);
         return;
     }
+    GLfloat lightMatrix[16];
+    if (flashlight)
+        mapFlashlight((Vec){lamp[0], lamp[1], lamp[2]}, beam, w, h, lightMatrix);
     glClearColor(sky[0], sky[1], sky[2], 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glMatrixMode(GL_PROJECTION);
@@ -811,13 +915,13 @@ static void render(GLFWwindow *window, int receivers)
     glEnable(GL_FOG);
     glEnable(GL_LIGHTING);
     glLightfv(GL_LIGHT1, GL_POSITION, moonDirection);
+    forest();
     if (flashlight)
     {
-        glEnable(GL_LIGHT0);
         glLightfv(GL_LIGHT0, GL_POSITION, lamp);
         glLightfv(GL_LIGHT0, GL_SPOT_DIRECTION, beamVector);
+        drawFlashlight(lightMatrix);
     }
-    forest();
     if (flashlight && receivers && viewMode != TRAIL_VIEW)
         drawShadows(lamp, receivers);
     glDisable(GL_LIGHT0);
@@ -967,6 +1071,36 @@ static void testView(int route, int endpoint)
     pitch = atan2f(-2.15f, hypotf(hidden.x - player.x, hidden.z - player.z)) - lightPitch;
 }
 
+/* From above, the camera sees the rear rock even when the beam cannot. */
+static int testOcclusion(GLFWwindow *window, int w, int h)
+{
+    Prop saved[] = {props[0], props[1]};
+    int count = propCount;
+    props[0] = (Prop){0, -.5f, 1, 1.4f, 0};
+    props[1] = (Prop){0, 1.6f, .65f, 4.5f, 0};
+    makeClueFacets();
+    viewMode = MAP_VIEW;
+    player = (Vec){0, 1.75f, 3};
+    yaw = 0;
+    pitch = -.52f - lightPitch;
+    unsigned char sample[3][4];
+    for (int i = 0; i < 3; ++i)
+    {
+        flashlight = i != 0;
+        propCount = i == 1 ? 1 : 2;
+        render(window, 0);
+        glReadPixels(w / 2, h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sample[i]);
+    }
+    props[0] = saved[0];
+    props[1] = saved[1];
+    propCount = count;
+    makeClueFacets();
+    viewMode = TRAIL_VIEW;
+    printf("Rear rock red channel: moon %u, clear %u, blocked %u\n",
+           sample[0][0], sample[1][0], sample[2][0]);
+    return sample[1][0] > sample[0][0] + 5 && !memcmp(sample[0], sample[2], 3);
+}
+
 static int smokeTest(GLFWwindow *window)
 {
     int w, h;
@@ -980,8 +1114,8 @@ static int smokeTest(GLFWwindow *window)
         free(litWithout);
         return 0;
     }
+    int clueViewsCorrect = testOcclusion(window, w, h);
     testView(1, 0);
-    int clueViewsCorrect = 1;
     for (int mode = TRAIL_VIEW; mode < VIEW_COUNT; ++mode)
     {
         int darkened = compareShadows(window, w, h, ALL_SHADOWS, litWith, litWithout);
@@ -1125,6 +1259,7 @@ int main(int argc, char **argv)
     if (quadric)
         gluDeleteQuadric(quadric);
     glDeleteTextures(MATERIALS, textures);
+    glDeleteTextures(1, &shadowMap);
     glfwDestroyWindow(window);
     glfwTerminate();
     return ok ? 0 : 1;
