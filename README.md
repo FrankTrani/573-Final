@@ -59,7 +59,3 @@ make
   clips each projected fragment to its surface. Those fragments are the
   visual clues during the hunt. A location check uses Bigfoot's current world
   coordinates, and his model becomes visible on the reward screen.
-
-Run `./bigfoot --smoke-test` from a graphical session to check flashlight
-occlusion, first-person clue hiding, ground, tree, and rock
-shadows, all six cover spots, pose changes, location checks, and restart.
